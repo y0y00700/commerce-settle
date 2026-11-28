@@ -45,6 +45,19 @@ public class OrderAdmissionConfiguration {
       Clock clock,
       MeterRegistry registry,
       @Value("${app.order-admission.paused:false}") boolean paused) {
+    var service =
+        new OrderAdmissionService(
+            new OrderAdmissionState(requiredSignals()), metrics, clock, paused);
+    Gauge.builder("commerce.order.admission.open", service, s -> s.isOpen() ? 1 : 0)
+        .register(registry);
+    return service;
+  }
+
+  /**
+   * 신규 주문 접수 gate의 필수 관측. 신규 주문이 부하를 더하는 경로만 둔다. 지급 작업(settlement.payout_jobs)은 일배치가 만들고 주문을 막아도 줄지
+   * 않으므로 제외하고 지급 지연·작업 적체 알람으로 감시한다(ADR 0018).
+   */
+  static Set<Key> requiredSignals() {
     Set<Key> required = new HashSet<>();
     for (String group : new String[] {"commerce.v1", "payment.v1", "settlement.v1"})
       required.add(new Key(Signal.LAG, group));
@@ -56,19 +69,14 @@ public class OrderAdmissionConfiguration {
           "payment.inbox",
           "payment.payment_jobs",
           "settlement.outbox",
-          "settlement.inbox",
-          "settlement.payout_jobs"
+          "settlement.inbox"
         }) {
       required.add(new Key(Signal.QUEUE_SIZE, queue));
       required.add(new Key(Signal.DUE_AGE, queue));
     }
     for (String store : new String[] {"kafka", "postgres"})
       required.add(new Key(Signal.STORAGE, store));
-    var service =
-        new OrderAdmissionService(new OrderAdmissionState(required), metrics, clock, paused);
-    Gauge.builder("commerce.order.admission.open", service, s -> s.isOpen() ? 1 : 0)
-        .register(registry);
-    return service;
+    return Set.copyOf(required);
   }
 
   @Bean

@@ -1,7 +1,7 @@
 # 지급 작업 적체를 신규 주문 접수 gate에서 분리
 
 - 제안일: 2026-11-29
-- 상태: 채택 (2026-11-29, 개인 fork 개선 작업. 팀 결정 절차 없음). 구현·재측정 전
+- 상태: 채택 (2026-11-29, 개인 fork 개선 작업. 팀 결정 절차 없음). 구현 완료(2026-11-29), 재측정 전
 - 범위: Commerce 신규 주문 접수 gate([업무 정책](../policies.md#신규-접수-제한과-재개))의 필수 관측 중 `settlement.payout_jobs`
 - 연결 문서: [정산 일배치 범위·실행 시각](0007-settlement-batch-scope-and-schedule.md) D2, [Kafka 전달과 처리 용량](0005-kafka-event-delivery-and-capacity.md), [운영 알람](../policies.md#운영-알람)
 
@@ -39,7 +39,7 @@ ADR 0007 D2는 10:00을 고른 이유 중 하나로 "부하 시험에서 일배�
 
 ## 결정 (제안)
 
-`settlement.payout_jobs`를 신규 주문 접수 gate의 필수 관측(`QUEUE_SIZE`·`DUE_AGE`)에서 뺍니다. 지급 적체는 기존 [운영 알람](../policies.md#운영-알람)의 **지급 지연**(확정 배치가 회차 마감 후 30분/60분 미지급, WARNING/CRITICAL)과 **금융 미확정**으로 다룹니다.
+`settlement.payout_jobs`를 신규 주문 접수 gate의 필수 관측(`QUEUE_SIZE`·`DUE_AGE`)에서 뺍니다. 지급 적체는 기존 [운영 알람](../policies.md#운영-알람)의 **지급 지연**(확정 배치가 회차 마감 후 30분/60분 미지급, WARNING/CRITICAL), **작업 적체**(도래 지연 300초/900초, 모든 금융 대기열 대상이라 지급 작업도 포함)와 **금융 미확정**으로 다룹니다.
 
 gate에 남는 것: Commerce·Payment·Settlement의 Kafka lag, Outbox·Inbox, `payment.payment_jobs`, 저장소 사용률, 관측 유효성. 신규 주문이 실제로 부하를 더하는 경로는 모두 그대로 감시합니다. Settlement의 Outbox·Inbox도 남기므로, 지급 처리가 Settlement를 전반적으로 막아 원장 반영이 밀리는 경우는 여전히 gate가 잡습니다.
 
@@ -70,5 +70,7 @@ gate에 남는 것: Commerce·Payment·Settlement의 Kafka lag, Outbox·Inbox, `
 4. 단위 테스트: (a) 운영 설정이 만드는 필수 관측 집합에 `settlement.payout_jobs` 키가 없음. 지금은 집합이 설정 Bean 안에서 바로 만들어지므로 집합을 만드는 부분을 분리하거나 Spring 컨텍스트 테스트가 필요합니다. (b) `payout_jobs` 도래 지연 65초 표본이 들어와도 gate를 닫거나 재개를 막지 않음
 
 남는 결합: `PrometheusAdmissionMetrics`는 필수 여부와 관계없이 `financial_queue_*` 시계열을 모두 읽고, 음수·NaN·중복 값이나 중복 시각이 있으면 관측 실패로 gate를 닫습니다. 형식이 깨진 `payout_jobs` 시계열은 여전히 gate를 닫을 수 있습니다. 조회 선택자를 필수 대상으로 좁힐지는 구현 때 정합니다.
+
+구현 결정(2026-11-29): 조회 범위는 그대로 둡니다. 형식 오류는 적체가 아니라 수집기 버그이고, 다른 대기열의 시계열이 깨져도 똑같이 gate가 닫히므로 지급 작업만 다르게 다룰 이유가 없습니다. 변경을 필수 목록 한 줄로 한정합니다. 필수 집합은 `OrderAdmissionConfiguration.requiredSignals()`로 분리해 단위 테스트(`OrderAdmissionConfigurationTest`)로 검증합니다.
 
 채택하면 [업무 정책](../policies.md#신규-접수-제한과-재개)에서 세 곳을 고칩니다. 중단 조건 표의 "소유 서비스별 미완료 Outbox·금융 Inbox·금융 Job" 행에 지급 작업 제외를 밝히고, "알림 전용 그룹·Job" 제외 문장에 지급 작업을 추가하고, 필수 대기열 목록에서 `settlement.payout_jobs`를 뺍니다. ADR 0007 D2에는 이 결과를 연결합니다.
