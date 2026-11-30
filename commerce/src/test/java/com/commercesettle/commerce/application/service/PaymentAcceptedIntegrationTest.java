@@ -70,6 +70,8 @@ import org.testcontainers.kafka.KafkaContainer;
       "app.auth.password-reset.delivery-key=payment-accepted-test-delivery-key-32bytes",
       "app.address.encryption-key=payment-accepted-test-address-key-32bytes",
       "app.kafka.payment-accepted.enabled=true",
+      // 실제 Kafka 수신이 WAITING으로 인계되고 처리기가 반영하는 경로를 본다. 수신 직후 반영은 서비스를 직접 불러 검증한다.
+      "app.kafka.payment-accepted.apply-on-receive=false",
       "app.internal-auth.senders.gateway.current="
           + PaymentAcceptedIntegrationTest.GATEWAY_CREDENTIAL,
       "spring.kafka.consumer.auto-offset-reset=earliest"

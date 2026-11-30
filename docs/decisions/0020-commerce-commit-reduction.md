@@ -1,7 +1,7 @@
 # Commerce 결제 이벤트 수신 직후 반영
 
 - 제안일: 2026-11-30
-- 상태: 제안 (개인 fork 개선 작업. 채택은 끔/켬 측정 뒤 결정). 설정 스위치로 넣고 기본값은 꺼짐
+- 상태: 채택 (2026-11-30, 개인 fork 개선 작업. 끔/켬 측정 뒤 결정). 스위치 기본값을 켬으로, Commerce Listener 동시성 기본값을 1 → 3으로 바꿈
 - 범위: Commerce의 Payment 이벤트 수신(`PaymentAccepted`와 주문 결과 `PaymentConfirmed`·`PaymentDeclined`·`PaymentCancelled`·`PaymentCancellationRejected`·`RefundAccepted`·`RefundCompleted`·`RefundFailed`)
 - 연결 문서: [ADR 0019](0019-payment-commit-reduction.md)(안 C), [Kafka 전달과 처리 용량](0005-kafka-event-delivery-and-capacity.md) "Inbox와 Worker", [서비스 흐름 조율](0011-service-workflow-coordination.md)
 
@@ -11,9 +11,9 @@ ADR 0019를 켜자 Payment가 주문 유입 속도대로 결제를 확정했고(
 
 또 로컬 기본값은 Commerce Kafka Listener 동시성이 1(`COMMERCE_KAFKA_LISTENER_CONCURRENCY`)이라 세 파티션의 수신 커밋을 한 스레드가 차례로 기다린다. 성능 환경 설정(`infra/ecs/performance.json`)은 3이다.
 
-## 결정 (제안)
+## 결정
 
-Payment(ADR 0019)와 같은 방식으로, Consumer가 받은 결제 이벤트를 Inbox에 저장하는 트랜잭션에서 바로 주문에 반영한다. 설정 스위치 `app.kafka.payment-accepted.apply-on-receive`(`COMMERCE_APPLY_ON_RECEIVE`, 기본 꺼짐)로 켜고 끈다.
+Payment(ADR 0019)와 같은 방식으로, Consumer가 받은 결제 이벤트를 Inbox에 저장하는 트랜잭션에서 바로 주문에 반영한다. 설정 스위치 `app.kafka.payment-accepted.apply-on-receive`(`COMMERCE_APPLY_ON_RECEIVE`, 기본 켬)로 켜고 끈다. Listener 동시성 기본값(`COMMERCE_KAFKA_LISTENER_CONCURRENCY`)도 파티션 수인 3으로 올린다.
 
 - 원본을 `WAITING`으로 저장한 직후, 같은 트랜잭션에서 처리기와 같은 반영 코드(주문 잠금 → 결제 ID 연결 또는 결과 반영 → Inbox 완료 기록)를 실행한다. 수신·반영 2커밋이 1커밋이 된다(주문당 −2).
 - Commerce Inbox에는 선점 상태가 없고 처리기는 `FOR UPDATE SKIP LOCKED`로 고른다. 이 트랜잭션에서 넣은 행은 커밋 전까지 다른 처리기에 보이지 않으므로 따로 선점하지 않는다. 처리기 깨우기 신호도 보내지 않는다.
