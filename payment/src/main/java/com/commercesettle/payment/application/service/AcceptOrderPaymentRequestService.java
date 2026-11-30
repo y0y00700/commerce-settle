@@ -34,7 +34,7 @@ public class AcceptOrderPaymentRequestService implements OrderPaymentRequestAcce
   void applyOnReceive(
       PlatformTransactionManager manager,
       ObjectProvider<ApplyOrderPaymentRequestService> applier,
-      @Value("${app.payment-request-processor.apply-on-receive:false}") boolean enabled) {
+      @Value("${app.payment-request-processor.apply-on-receive:true}") boolean enabled) {
     // 인계 경로는 기존 @Transactional(REQUIRED)과 같은 기본 설정의 트랜잭션으로 저장한다.
     configure(new TransactionTemplate(manager), enabled ? applier.getObject() : null);
   }

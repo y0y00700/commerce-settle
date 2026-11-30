@@ -1,7 +1,7 @@
 # Payment 주문당 커밋 수 줄이기: 수신 직후 반영
 
 - 제안일: 2026-11-30
-- 상태: 제안 (개인 fork 개선 작업. 채택은 재측정 뒤 결정). 구현은 설정 스위치로 넣고 기본값은 꺼짐
+- 상태: 채택 (2026-11-30, 개인 fork 개선 작업. 끔/켬 측정 뒤 결정). 설정 스위치는 남겨 두고 기본값을 켬으로 바꿈
 - 범위: Payment의 Commerce 이벤트 수신(`OrderPaymentRequested`, `MileageAccrualScheduled`, `MileageAccrualConfirmed`)
 - 연결 문서: [Kafka 전달과 처리 용량](0005-kafka-event-delivery-and-capacity.md) "Inbox와 Worker", [서비스 흐름 조율](0011-service-workflow-coordination.md) 원자 저장 규칙, [ADR 0018](0018-payout-backlog-and-order-admission.md) 검증 결과의 성능 저하
 
@@ -28,9 +28,9 @@ ADR 0018 재측정에서 DB가 커질수록 주문 지연과 결제 처리량이
 
 `synchronous_commit=off`는 장애 때 최근 커밋을 잃을 수 있어 금융 데이터에 쓸 수 없다. 그래서 같은 보장을 유지한 채 **커밋 수 자체를 줄인다**.
 
-## 결정 (제안)
+## 결정
 
-Payment에서 외부 호출과 무관하게 나뉘어 있던 수신·선점·반영 커밋을 합친다. 설정 스위치 `app.payment-request-processor.apply-on-receive`(기본 꺼짐)로 켜고 끈다.
+Payment에서 외부 호출과 무관하게 나뉘어 있던 수신·선점·반영 커밋을 합친다. 설정 스위치 `app.payment-request-processor.apply-on-receive`(`PAYMENT_APPLY_ON_RECEIVE`, 기본 켬)로 켜고 끈다. 끄면 이전처럼 모든 수신 이벤트를 처리기가 반영한다.
 
 - Consumer가 받은 결제 요청·구매 적립 예정/확정을, 처리기 선점과 같은 상태(시도 1회, `CLAIMED`, 임대 만료까지 미룸)로 Inbox에 저장하고 **같은 트랜잭션에서 반영**한 뒤 offset을 커밋한다. 수신·선점·반영 3커밋이 1커밋이 된다(이벤트 2종, 주문당 −4).
 - ADR 0005 "Consumer는 처리에 필요한 Inbox·실행 작업 또는 로컬 업무 반영을 같은 DB 트랜잭션으로 저장한 뒤 offset을 커밋"의 범위다. 반영에는 외부 호출이 없다. Settlement가 이미 이 방식이다.
