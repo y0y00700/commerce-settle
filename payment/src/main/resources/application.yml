@@ -163,6 +163,9 @@ app:
     # 선점 뒤 처리 결과나 실패를 기록하기 전까지 다른 처리기가 같은 요청을 다시 잡지 않는 시간.
     # 한 건의 처리 트랜잭션보다 충분히 길어야 한다.
     lease-ms: 30000
+    # 켜면 결제 요청·구매 적립 예정/확정을 Consumer가 받은 트랜잭션에서 바로 반영한다(수신·선점·반영 3커밋 → 1커밋).
+    # 반영이 실패하면 처리기 실패 기록과 같은 WAITING으로 넘긴다. 취소·환불 이벤트는 항상 처리기가 반영한다(ADR 0019, 제안).
+    apply-on-receive: ${PAYMENT_APPLY_ON_RECEIVE:false}
   payment-approval:
     # PAYMENT_ROLE=worker에서만 동작한다. 외부 결제액이 있는 결제의 승인 작업을 PG 대역에 보내고 결과를 반영한다.
     enabled: false

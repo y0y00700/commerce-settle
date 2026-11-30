@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.awaitility.Awaitility.await;
 
 import com.commercesettle.payment.application.event.EventEnvelope;
+import com.commercesettle.payment.application.event.MileageAccrualConfirmedPayload;
 import com.commercesettle.payment.application.event.OrderPaymentRequestedPayload;
 import com.commercesettle.payment.application.event.PaymentCancellationRequestedPayload;
 import com.commercesettle.payment.application.port.InboxClaim;
@@ -101,6 +102,7 @@ class PaymentRequestProcessingIntegrationTest {
     jdbc.update("DELETE FROM payment.mileage_wallets");
     jdbc.update("DELETE FROM payment.payment_jobs");
     jdbc.update("DELETE FROM payment.payments");
+    jdbc.update("DELETE FROM payment.inbox_conflicts");
     jdbc.update("DELETE FROM payment.inbox");
     jdbc.update("DELETE FROM payment.outbox");
   }
@@ -134,6 +136,177 @@ class PaymentRequestProcessingIntegrationTest {
         .containsEntry("message_key", paymentId.toString())
         .containsEntry("status", "PENDING");
     assertThat(service.processNext()).isFalse();
+  }
+
+  @Test
+  @DisplayName("수신 직후 반영은 저장·결제·승인 작업·APPLIED를 한 트랜잭션으로 커밋하고 처리기에 남기지 않는다")
+  void appliesOnReceiveInOneTransaction() {
+    applyOnReceive(cardPaymentEvent());
+
+    JdbcTemplate jdbc = new JdbcTemplate(dataSource);
+    UUID paymentId =
+        jdbc.queryForObject(
+            "SELECT id FROM payment.payments WHERE order_id = ?", UUID.class, ORDER_ID);
+    // 마지막으로 쓴 트랜잭션 ID(xmin)가 네 테이블 모두 같다 = 한 커밋.
+    assertThat(
+            jdbc.queryForObject(
+                """
+                SELECT count(DISTINCT x) FROM (
+                  SELECT xmin::text x FROM payment.inbox UNION ALL
+                  SELECT xmin::text FROM payment.payments UNION ALL
+                  SELECT xmin::text FROM payment.payment_jobs UNION ALL
+                  SELECT xmin::text FROM payment.outbox) t
+                """,
+                Long.class))
+        .isEqualTo(1);
+    assertThat(
+            jdbc.queryForMap(
+                "SELECT status, result_ref, attempts, observation_state, next_run_at"
+                    + " FROM payment.inbox"))
+        .containsEntry("status", "APPLIED")
+        .containsEntry("result_ref", paymentId)
+        .containsEntry("attempts", 1)
+        .containsEntry("observation_state", "CLAIMED")
+        .containsEntry("next_run_at", null);
+    assertThat(
+            jdbc.queryForObject(
+                "SELECT business_key FROM payment.payment_jobs WHERE payment_id = ?",
+                UUID.class,
+                paymentId))
+        .isEqualTo(CYCLE_ID);
+    assertThat(jdbc.queryForObject("SELECT event_type FROM payment.outbox", String.class))
+        .isEqualTo("PaymentAccepted");
+    assertThat(service.processNext()).isFalse();
+  }
+
+  @Test
+  @DisplayName("수신 직후 반영에서 같은 이벤트를 다시 받으면 기존 결과를 따르고 결제를 다시 만들지 않는다")
+  void ignoresRedeliveryOnReceive() {
+    applyOnReceive(cardPaymentEvent());
+    applyOnReceive(cardPaymentEvent());
+
+    JdbcTemplate jdbc = new JdbcTemplate(dataSource);
+    assertThat(jdbc.queryForObject("SELECT count(*) FROM payment.payments", Long.class))
+        .isEqualTo(1);
+    assertThat(jdbc.queryForObject("SELECT count(*) FROM payment.inbox", Long.class)).isEqualTo(1);
+    assertThat(jdbc.queryForObject("SELECT count(*) FROM payment.outbox", Long.class)).isEqualTo(1);
+  }
+
+  @Test
+  @DisplayName("수신 직후 반영이 실패하면 전부 롤백하고 처리기 실패 기록과 같은 WAITING으로 넘겨 처리기가 이어서 반영한다")
+  void handsFailedReceiveToProcessor() {
+    transactions.beforeNextProcessingCommit(
+        () -> {
+          throw new IllegalStateException("injected failure");
+        });
+
+    applyOnReceive(cardPaymentEvent());
+
+    JdbcTemplate jdbc = new JdbcTemplate(dataSource);
+    assertThat(jdbc.queryForObject("SELECT count(*) FROM payment.payments", Long.class)).isZero();
+    assertThat(jdbc.queryForObject("SELECT count(*) FROM payment.outbox", Long.class)).isZero();
+    var row =
+        jdbc.queryForMap(
+            "SELECT status, attempts, last_error_code, observation_state, next_run_at"
+                + " FROM payment.inbox");
+    assertThat(row)
+        .containsEntry("status", "WAITING")
+        .containsEntry("attempts", 1)
+        .containsEntry("last_error_code", "PAYMENT_REQUEST_PROCESSING_FAILED")
+        .containsEntry("observation_state", "RETRY");
+    assertThat(((Timestamp) row.get("next_run_at")).toInstant())
+        .isEqualTo(NOW.plus(Duration.ofSeconds(1)));
+    // 재시도 시각 전에는 처리기가 잡지 않는다.
+    assertThat(service.processNext()).isFalse();
+
+    clock.set(NOW.plus(Duration.ofSeconds(1)));
+    assertThat(service.processNext()).isTrue();
+
+    assertThat(jdbc.queryForMap("SELECT status, attempts FROM payment.inbox"))
+        .containsEntry("status", "APPLIED")
+        .containsEntry("attempts", 2);
+    assertThat(jdbc.queryForObject("SELECT count(*) FROM payment.payments", Long.class))
+        .isEqualTo(1);
+  }
+
+  @Test
+  @DisplayName("수신 직후 반영도 업무상 거절은 롤백하지 않고 사유와 함께 REVIEW_REQUIRED로 남긴다")
+  void reviewsBusinessRejectionOnReceive() {
+    // 지갑이 없는데 마일리지를 쓰는 요청이다.
+    applyOnReceive(event(UUID.randomUUID(), ORDER_ID, CYCLE_ID, 10_000, 2_000));
+
+    JdbcTemplate jdbc = new JdbcTemplate(dataSource);
+    assertThat(jdbc.queryForMap("SELECT status, attempts, last_error_code FROM payment.inbox"))
+        .containsEntry("status", "REVIEW_REQUIRED")
+        .containsEntry("attempts", 1)
+        .containsEntry("last_error_code", "PAYMENT_REQUEST_MILEAGE_INSUFFICIENT");
+    assertThat(jdbc.queryForObject("SELECT count(*) FROM payment.payments", Long.class)).isZero();
+  }
+
+  @Test
+  @DisplayName("수신 직후 반영에서 같은 ID의 다른 본문은 원래 결과를 덮어쓰지 않고 충돌로만 남긴다")
+  void recordsConflictOnReceive() {
+    applyOnReceive(cardPaymentEvent());
+    // 같은 eventId에 금액만 다른 본문.
+    applyOnReceive(
+        cardPaymentEvent().replace("\"grossAmount\": 23000", "\"grossAmount\": 23001"), 1L);
+
+    JdbcTemplate jdbc = new JdbcTemplate(dataSource);
+    assertThat(jdbc.queryForObject("SELECT count(*) FROM payment.inbox_conflicts", Long.class))
+        .isEqualTo(1);
+    assertThat(jdbc.queryForObject("SELECT count(*) FROM payment.payments", Long.class))
+        .isEqualTo(1);
+    assertThat(jdbc.queryForObject("SELECT status FROM payment.inbox", String.class))
+        .isEqualTo("APPLIED");
+  }
+
+  @Test
+  @DisplayName("수신 직후 반영에서 구매 적립 확정이 예정보다 먼저 오면 처리기 재시도와 같은 WAITING으로 미룬다")
+  void defersAccrualConfirmationOnReceive() {
+    String json =
+        """
+        {"eventId":"00000000-0000-0000-0000-0000000000f1","eventType":"MileageAccrualConfirmed",
+         "eventVersion":1,"occurredAt":"2026-01-10T00:00:01Z",
+         "aggregateId":"%1$s","aggregateVersion":9,
+         "payload":{"paymentId":"00000000-0000-0000-0000-0000000000f2","orderId":"%1$s",
+           "accrualAmount":100,"confirmedAt":"2026-01-10T00:00:00Z"}}
+        """
+            .formatted(ORDER_ID);
+    byte[] body = json.getBytes(StandardCharsets.UTF_8);
+    try {
+      EventEnvelope<MileageAccrualConfirmedPayload> event =
+          mapper.readValue(body, new TypeReference<>() {});
+      service.applyOnReceive(event, new Source("commerce-settle.commerce.v1", 0, 0L, body));
+    } catch (IOException exception) {
+      throw new IllegalStateException(exception);
+    }
+
+    var row =
+        new JdbcTemplate(dataSource)
+            .queryForMap(
+                "SELECT status, attempts, last_error_code, next_run_at, version FROM payment.inbox");
+    assertThat(row)
+        .containsEntry("status", "WAITING")
+        .containsEntry("attempts", 1)
+        .containsEntry("last_error_code", "MILEAGE_ACCRUAL_NOT_SCHEDULED")
+        .containsEntry("version", 1L);
+    assertThat(((Timestamp) row.get("next_run_at")).toInstant())
+        .isEqualTo(NOW.plus(Duration.ofSeconds(1)));
+  }
+
+  private void applyOnReceive(String json) {
+    applyOnReceive(json, 0L);
+  }
+
+  private void applyOnReceive(String json, long offset) {
+    byte[] body = json.getBytes(StandardCharsets.UTF_8);
+    try {
+      EventEnvelope<OrderPaymentRequestedPayload> event =
+          mapper.readValue(body, new TypeReference<>() {});
+      service.applyOnReceive(event, new Source("commerce-settle.commerce.v1", 0, offset, body));
+    } catch (IOException exception) {
+      throw new IllegalStateException(exception);
+    }
   }
 
   @Test

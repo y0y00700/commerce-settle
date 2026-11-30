@@ -84,6 +84,37 @@ public class JdbcInboxStore implements InboxStore {
 
   @Override
   public void saveWaiting(EventEnvelope<?> event, Source source) {
+    if (insert(event, source, 0, null, null, null) != null) {
+      events.publishEvent(new PaymentWorkAvailable(PaymentWorkAvailable.Kind.REQUEST));
+    }
+  }
+
+  @Override
+  public Optional<WaitingInboxEvent> saveClaimed(
+      EventEnvelope<?> event, Source source, Instant now, Instant leaseUntil) {
+    if (!leaseUntil.isAfter(now)) {
+      throw new IllegalArgumentException("Invalid inbox claim");
+    }
+    // 처리기 선점과 같은 상태(시도 1회, CLAIMED, 임대 만료까지 미룸)로 넣는다. 커밋 전에는 다른 처리기에 보이지 않는다.
+    UUID id = insert(event, source, 1, "CLAIMED", null, leaseUntil);
+    return id == null ? Optional.empty() : Optional.of(new WaitingInboxEvent(id, 0, 1, now, event));
+  }
+
+  @Override
+  public void saveRetry(
+      EventEnvelope<?> event, Source source, String errorCode, Instant retryAt, Instant now) {
+    // 처리기 경로의 recordFailure와 같은 결과(시도 1회, 사유, RETRY, 대기 뒤 재처리)로 넣는다.
+    insert(event, source, 1, "RETRY", requireErrorCode(errorCode), Objects.requireNonNull(retryAt));
+  }
+
+  /** 새로 넣었으면 Inbox ID, 같은 이벤트가 이미 있으면(같은 본문 중복·다른 본문 충돌 기록) null을 돌려준다. */
+  private UUID insert(
+      EventEnvelope<?> event,
+      Source source,
+      int attempts,
+      String observationState,
+      String errorCode,
+      Instant nextRunAt) {
     byte[] body = source.body();
     try {
       EventEnvelope<?> decoded = mapper.readValue(body, envelopeType(event.eventType()));
@@ -93,8 +124,16 @@ public class JdbcInboxStore implements InboxStore {
     } catch (IOException exception) {
       throw new IllegalArgumentException("Invalid inbox source body");
     }
+    UUID id = UUID.randomUUID();
     var params =
-        new MapSqlParameterSource("id", UUID.randomUUID())
+        new MapSqlParameterSource("id", id)
+            .addValue("attempts", attempts)
+            .addValue("observationState", observationState)
+            .addValue("errorCode", errorCode)
+            .addValue(
+                "nextRunAt",
+                nextRunAt == null ? null : toTimestamp(nextRunAt),
+                Types.TIMESTAMP_WITH_TIMEZONE)
             .addValue("consumer", consumer)
             .addValue("eventId", event.eventId())
             .addValue("type", event.eventType())
@@ -119,15 +158,16 @@ public class JdbcInboxStore implements InboxStore {
         jdbc.update(
             """
         INSERT INTO payment.inbox (order_accepted_at,trace_parent,id,consumer,event_id,event_type,event_version,occurred_at,payload,
-            raw_body,body_hash,source_topic,source_partition,source_offset,aggregate_id,aggregate_version,status,next_run_at)
+            raw_body,body_hash,source_topic,source_partition,source_offset,aggregate_id,aggregate_version,status,next_run_at,
+            attempts,observation_state,last_error_code)
         VALUES (:orderAcceptedAt,:traceParent,:id,:consumer,:eventId,:type,:eventVersion,CAST(:occurred AS timestamptz),CAST(:json AS jsonb),
-            :body,:hash,:topic,:partition,:offset,:aggregate,:aggregateVersion,'WAITING',clock_timestamp())
+            :body,:hash,:topic,:partition,:offset,:aggregate,:aggregateVersion,'WAITING',
+            coalesce(CAST(:nextRunAt AS timestamptz), clock_timestamp()),:attempts,:observationState,:errorCode)
         ON CONFLICT (consumer,event_id) DO NOTHING
         """,
             params);
     if (inserted == 1) {
-      events.publishEvent(new PaymentWorkAvailable(PaymentWorkAvailable.Kind.REQUEST));
-      return;
+      return id;
     }
     var original =
         jdbc.queryForObject(
@@ -138,7 +178,7 @@ public class JdbcInboxStore implements InboxStore {
       throw new IllegalStateException("Existing inbox record was not visible");
     }
     if (Arrays.equals(original.body(), body)) {
-      return;
+      return null;
     }
     params.addValue("inboxId", original.id()).addValue("conflictId", UUID.randomUUID());
     // 충돌 행까지 커밋한 뒤 반환한다. 원래 Inbox·업무 결과를 덮어쓰지 않는다.
@@ -150,6 +190,7 @@ public class JdbcInboxStore implements InboxStore {
         ON CONFLICT (consumer,event_id,source_topic,source_partition,source_offset) DO NOTHING
         """,
         params);
+    return null;
   }
 
   @Override
