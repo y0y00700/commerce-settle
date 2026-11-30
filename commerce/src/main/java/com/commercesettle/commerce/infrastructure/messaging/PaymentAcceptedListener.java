@@ -23,7 +23,10 @@ import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.springframework.kafka.annotation.KafkaListener;
 import org.springframework.kafka.support.Acknowledgment;
 
-/** 원문 검증·영속 인계가 성공한 뒤에만 ACK한다. 업무 반영은 별도 처리기가 맡는다. */
+/**
+ * 원문 검증·영속 인계가 성공한 뒤에만 ACK한다. 업무 반영은 별도 처리기가 맡는다. 수신 직후 반영(ADR 0020)을 켜면 결제 접수·결과 이벤트는 인계와 반영을 함께
+ * 커밋하거나, 반영이 실패하면 처리기용 재시도 대기를 커밋한 뒤 ACK한다.
+ */
 public class PaymentAcceptedListener {
   private static final Pattern UUID_PATTERN =
       Pattern.compile(
@@ -33,6 +36,7 @@ public class PaymentAcceptedListener {
   private final PaymentAcceptedService service;
   private final OrderResultService results;
   private final OrderResultContracts contracts;
+  private boolean applyOnReceive;
 
   public PaymentAcceptedListener(
       ObjectMapper mapper, PaymentAcceptedService service, OrderResultService results) {
@@ -57,14 +61,20 @@ public class PaymentAcceptedListener {
     this.contracts = new OrderResultContracts(mapper);
   }
 
+  /** 켜면 결제 접수·결과 이벤트를 받은 트랜잭션에서 바로 반영한다. */
+  public void applyOnReceive(boolean enabled) {
+    this.applyOnReceive = enabled;
+  }
+
   @KafkaListener(id = "paymentAccepted", idIsGroup = false, topics = "commerce-settle.payment.v1")
   public void receive(ConsumerRecord<String, byte[]> record, Acknowledgment acknowledgment) {
     var json = read(record);
     String type = json.path("eventType").asText();
     if (OrderResultContracts.TYPES.contains(type)) {
       var event = decodeResult(record, json);
-      results.accept(
-          event, new Source(record.topic(), record.partition(), record.offset(), record.value()));
+      var source = new Source(record.topic(), record.partition(), record.offset(), record.value());
+      if (applyOnReceive) results.applyOnReceive(event, source);
+      else results.accept(event, source);
       acknowledgment.acknowledge();
       return;
     }
@@ -81,8 +91,9 @@ public class PaymentAcceptedListener {
       return;
     }
     var event = decode(record, json);
-    service.accept(
-        event, new Source(record.topic(), record.partition(), record.offset(), record.value()));
+    var source = new Source(record.topic(), record.partition(), record.offset(), record.value());
+    if (applyOnReceive) service.applyOnReceive(event, source);
+    else service.accept(event, source);
     acknowledgment.acknowledge();
   }
 

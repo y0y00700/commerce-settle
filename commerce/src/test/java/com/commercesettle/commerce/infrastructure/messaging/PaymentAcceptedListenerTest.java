@@ -96,6 +96,32 @@ class PaymentAcceptedListenerTest {
   }
 
   @Test
+  @DisplayName("수신 직후 반영을 켜면 결제 접수는 반영 경로로 넘기고 반환 뒤에만 ACK한다")
+  void routesAcceptedToApplyOnReceive() throws Exception {
+    listener.applyOnReceive(true);
+
+    listener.receive(record(body()), ack);
+
+    var order = inOrder(service, ack);
+    order.verify(service).applyOnReceive(any(), any());
+    order.verify(ack).acknowledge();
+    org.mockito.Mockito.verify(service, org.mockito.Mockito.never()).accept(any(), any());
+  }
+
+  @Test
+  @DisplayName("수신 직후 반영의 실패 인계까지 실패하면 ACK하지 않는다")
+  void doesNotAcknowledgeApplyOnReceiveFailure() throws Exception {
+    listener.applyOnReceive(true);
+    doThrow(new IllegalStateException("injected failure"))
+        .when(service)
+        .applyOnReceive(any(), any());
+
+    assertThatThrownBy(() -> listener.receive(record(body()), ack))
+        .isInstanceOf(IllegalStateException.class);
+    verifyNoInteractions(ack);
+  }
+
+  @Test
   @DisplayName("원문 입력·반환 배열 변경이 보존할 출처 bytes를 바꾸지 않는다")
   void protectsSourceBytes() {
     byte[] body = {1, 2};

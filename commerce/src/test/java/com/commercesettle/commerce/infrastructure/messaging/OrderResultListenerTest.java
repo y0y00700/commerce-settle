@@ -92,6 +92,26 @@ class OrderResultListenerTest {
     verify(otherAck).acknowledge();
   }
 
+  @Test
+  @DisplayName("수신 직후 반영을 켜면 결제 결과는 결과 반영 경로로 넘기고 반환 뒤에만 ACK한다")
+  void routesResultToApplyOnReceive() throws Exception {
+    listener.applyOnReceive(true);
+    var json = valid();
+    listener.receive(
+        new ConsumerRecord<>(
+            "commerce-settle.payment.v1",
+            0,
+            0,
+            json.path("aggregateId").asText(),
+            mapper.writeValueAsBytes(json)),
+        ack);
+    var order = org.mockito.Mockito.inOrder(results, ack);
+    order.verify(results).applyOnReceive(any(), any());
+    order.verify(ack).acknowledge();
+    verify(results, org.mockito.Mockito.never()).accept(any(), any());
+    verifyNoInteractions(accepted);
+  }
+
   @ParameterizedTest
   @ValueSource(strings = {"RefundAccepted", "RefundCompleted", "RefundFailed"})
   @DisplayName("환불 집계 ID와 결제 Kafka key가 달라도 계약에 맞는 환불 결과를 인계한다")
