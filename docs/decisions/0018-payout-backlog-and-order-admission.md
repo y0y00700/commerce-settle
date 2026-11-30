@@ -1,7 +1,7 @@
 # 지급 작업 적체를 신규 주문 접수 gate에서 분리
 
 - 제안일: 2026-11-29
-- 상태: 채택 (2026-11-29, 개인 fork 개선 작업. 팀 결정 절차 없음). 구현·재측정 전
+- 상태: 채택 (2026-11-29, 개인 fork 개선 작업. 팀 결정 절차 없음). 구현 완료, 검증 1·4 확인, 검증 2·3 미완 (2026-11-29)
 - 범위: Commerce 신규 주문 접수 gate([업무 정책](../policies.md#신규-접수-제한과-재개))의 필수 관측 중 `settlement.payout_jobs`
 - 연결 문서: [정산 일배치 범위·실행 시각](0007-settlement-batch-scope-and-schedule.md) D2, [Kafka 전달과 처리 용량](0005-kafka-event-delivery-and-capacity.md), [운영 알람](../policies.md#운영-알람)
 
@@ -39,7 +39,7 @@ ADR 0007 D2는 10:00을 고른 이유 중 하나로 "부하 시험에서 일배�
 
 ## 결정 (제안)
 
-`settlement.payout_jobs`를 신규 주문 접수 gate의 필수 관측(`QUEUE_SIZE`·`DUE_AGE`)에서 뺍니다. 지급 적체는 기존 [운영 알람](../policies.md#운영-알람)의 **지급 지연**(확정 배치가 회차 마감 후 30분/60분 미지급, WARNING/CRITICAL)과 **금융 미확정**으로 다룹니다.
+`settlement.payout_jobs`를 신규 주문 접수 gate의 필수 관측(`QUEUE_SIZE`·`DUE_AGE`)에서 뺍니다. 지급 적체는 기존 [운영 알람](../policies.md#운영-알람)의 **지급 지연**(확정 배치가 회차 마감 후 30분/60분 미지급, WARNING/CRITICAL), **작업 적체**(도래 지연 300초/900초, 모든 금융 대기열 대상이라 지급 작업도 포함)와 **금융 미확정**으로 다룹니다.
 
 gate에 남는 것: Commerce·Payment·Settlement의 Kafka lag, Outbox·Inbox, `payment.payment_jobs`, 저장소 사용률, 관측 유효성. 신규 주문이 실제로 부하를 더하는 경로는 모두 그대로 감시합니다. Settlement의 Outbox·Inbox도 남기므로, 지급 처리가 Settlement를 전반적으로 막아 원장 반영이 밀리는 경우는 여전히 gate가 잡습니다.
 
@@ -71,4 +71,22 @@ gate에 남는 것: Commerce·Payment·Settlement의 Kafka lag, Outbox·Inbox, `
 
 남는 결합: `PrometheusAdmissionMetrics`는 필수 여부와 관계없이 `financial_queue_*` 시계열을 모두 읽고, 음수·NaN·중복 값이나 중복 시각이 있으면 관측 실패로 gate를 닫습니다. 형식이 깨진 `payout_jobs` 시계열은 여전히 gate를 닫을 수 있습니다. 조회 선택자를 필수 대상으로 좁힐지는 구현 때 정합니다.
 
+구현 결정(2026-11-29): 조회 범위는 그대로 둡니다. 형식 오류는 적체가 아니라 수집기 버그이고, 다른 대기열의 시계열이 깨져도 똑같이 gate가 닫히므로 지급 작업만 다르게 다룰 이유가 없습니다. 변경을 필수 목록 한 줄로 한정합니다. 필수 집합은 `OrderAdmissionConfiguration.requiredSignals()`로 분리해 단위 테스트(`OrderAdmissionConfigurationTest`)로 검증합니다.
+
 채택하면 [업무 정책](../policies.md#신규-접수-제한과-재개)에서 세 곳을 고칩니다. 중단 조건 표의 "소유 서비스별 미완료 Outbox·금융 Inbox·금융 Job" 행에 지급 작업 제외를 밝히고, "알림 전용 그룹·Job" 제외 문장에 지급 작업을 추가하고, 필수 대기열 목록에서 `settlement.payout_jobs`를 뺍니다. ADR 0007 D2에는 이 결과를 연결합니다.
+
+## 검증 결과 (2026-11-29)
+
+로컬 Mac·Compose, DB 초기화 후 같은 S4 조건(주문 80 TPS × 900초, 측정 시작 120초 뒤 S1-large 일배치, 지급 Worker 꺼짐).
+
+| 검증 | 결과 |
+| --- | --- |
+| 1. gate가 지급 작업으로 닫히지 않음 | **확인.** 겹침 3회(예열·r1·r2) 모두 `settlement.payout_jobs` 원인 차단 없음. 변경 전에는 같은 조건에서 배치 시작 73~84초 뒤 CLOSED, 이후 주문 전부 503 |
+| 2. H4·H5·주문 p95 +20% | **미판정.** 주문 단독 비교 1회뿐이고 1분 단위 p95 변동(143~478ms)이 기준보다 큼. 배치 구간 p95 겹침 323ms vs 단독 305ms(+5.9%) |
+| 3. 지급 Worker 켠 조건 | 미실행 |
+| 4. 단위 테스트 | **확인.** `OrderAdmissionConfigurationTest` 3개, 제외 줄을 되돌리면 모두 실패 |
+
+함께 드러난 점:
+
+- 겹침 r2에서 gate가 약 3.5분 닫혔다(503 16,796건). 원인은 `payment.inbox` 도래 지연 62초로, 결제 처리가 주문 속도를 따라가지 못한 것이다. gate가 설계대로 동작한 것이며 이 결정과 무관하다. 배치의 영향은 주문 지연보다 결제 확정 처리량(단독 78.9 → 겹침 61.3~75.9건/초)으로 나타났다.
+- 초기화한 DB가 회차마다 커지며 성능이 빠르게 나빠졌다(배치 전 p95 15 → 208ms, 배치 503 → 702초). Outbox·Inbox가 payment DB의 86%를 차지하고 상태 갱신의 HOT 비율이 0%다. 검증 2·3은 이 병목을 조사한 뒤 다시 측정한다.
