@@ -1,7 +1,7 @@
 # 성능 측정용 PostgreSQL 메모리
 
 - 제안일: 2026-12-01
-- 상태: 제안 (개인 fork 개선 작업. 5개 설정 × 3회 실측 뒤 작성)
+- 상태: 채택 (2026-12-02, 개인 fork 개선 작업. 팀 결정 절차 없음. 5개 설정 × 3회 실측 뒤 작성, PR #6으로 overlay 반영)
 - 범위: 로컬 정산·주문 측정 overlay(`tests/load/compose.settlement-perf.yml`)의 PostgreSQL 컨테이너. 기본 개발 환경(`compose.yml`), 결제 부하 overlay(`tests/load/compose.load.yml`, `payment_load.py`), ECS 성능 환경(`infra/ecs/performance.json`)은 바꾸지 않는다
 - 연결 문서: [ADR 0018](0018-payout-backlog-and-order-admission.md), [ADR 0019](0019-payment-commit-reduction.md), [ADR 0020](0020-commerce-commit-reduction.md), [EC2 배포와 부하 시험](0013-ec2-deployment-and-load-test.md), [실험 데이터 초기화](0016-experimental-data-reset.md)
 
