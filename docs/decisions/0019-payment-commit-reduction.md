@@ -1,7 +1,7 @@
 # Payment 주문당 커밋 수 줄이기: 수신 직후 반영
 
 - 제안일: 2026-11-30
-- 상태: 채택 (2026-11-30, 개인 fork 개선 작업. 끔/켬 측정 뒤 결정). 설정 스위치는 남겨 두고 기본값을 켬으로 바꿈
+- 상태: 채택 (2026-11-30, 개인 fork 개선 작업. 끔/켬 측정 뒤 결정). 설정 스위치는 남겨 두고 기본값을 켬으로 바꿈. 배경 진단 정정(2026-12-01, 끝의 "정정")
 - 범위: Payment의 Commerce 이벤트 수신(`OrderPaymentRequested`, `MileageAccrualScheduled`, `MileageAccrualConfirmed`)
 - 연결 문서: [Kafka 전달과 처리 용량](0005-kafka-event-delivery-and-capacity.md) "Inbox와 Worker", [서비스 흐름 조율](0011-service-workflow-coordination.md) 원자 저장 규칙, [ADR 0018](0018-payout-backlog-and-order-admission.md) 검증 결과의 성능 저하
 
@@ -87,3 +87,13 @@ Payment에서 외부 호출과 무관하게 나뉘어 있던 수신·선점·반
 - **결제 처리 한도가 풀렸다.** 끔에서는 결제 확정이 주문 유입을 따라가지 못해 Payment Inbox가 쌓였다. DB가 더 커진 마지막 회차에서는 대기 시간이 gate 한도(60초)를 넘어 3분 동안 신규 주문을 거절했다. 켬에서는 두 회차 모두 유입 속도대로 확정하고 Inbox 대기가 없다.
 - **WALWrite 대기 비중과 주문 접수 p95는 바뀌지 않았다.** 주문당 커밋은 줄었지만 같은 시간에 처리하는 결제가 늘어 초당 커밋 수요는 비슷하다. 주문 접수 지연은 Commerce 쪽 커밋이라 이번 범위 밖이다. 같은 조건 두 회차의 p95 차이가 끔/켬 차이만큼 커서 p95는 결론을 내지 않는다.
 - **다음 병목은 Commerce 수신이다.** 켬에서 결제 확정 이벤트가 빨리 들어와 `commerce.v1` lag이 평균 약 2.5배가 됐다(최대 3.3만 건). Commerce Inbox 대기는 최대 2.2초로 gate 한도에는 멀다. 안 C(Commerce 수신 직후 반영)의 근거가 된다.
+
+## 정정 (2026-12-01, ADR 0021)
+
+배경의 진단과 위 측정은 로컬 PostgreSQL 512MB · `shared_buffers` 128MB 조건이다(측정 시작 DB commerce 9.2GB · payment 9.6GB).
+
+- 배경의 "**커밋마다의 WAL fsync가 주된 병목**"은 이 조건에서만 맞다. 이후 빈 DB에서 3회 연속 측정한 주문 p95는 512MB에서 76 → 146 → 236ms, 4GB · 1GB에서 11 → 12 → 14ms였다. 512MB에서는 메모리 부족으로 늘어난 데이터 읽기·쓰기가 디스크를 나눠 써서 fsync가 느려진 것으로 본다. `max_wal_size` 8GB만으로는 지연이 그대로인 점도 다시 확인했다.
+- "p95는 결론을 내지 않는다"는 그대로 둔다. 이 조건의 지연은 메모리 압박이 크게 좌우했을 가능성이 높아 커밋 수 감축의 지연 효과는 판단할 수 없었다.
+- 채택 근거(결제 확정 72 → 79.8건/초, Payment Inbox 지연 0)는 측정한 512MB 조건에서 유효하다. 4GB에서 같은 처리량 한도가 있는지는 다시 측정하지 않았다.
+
+근거: [ADR 0021](0021-perf-postgres-memory.md).

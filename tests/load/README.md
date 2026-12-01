@@ -389,6 +389,7 @@ python3 -B tests/load/settlement_seed.py clean --run-id s1 --commerce
 ```
 
 - overlay는 정기 10:00 실행과 지급 Worker를 끄고 `POST /internal/perf/daily-settlement-runs`(기본 비활성, `operator:*` 자격)를 켭니다.
+- overlay는 PostgreSQL을 컨테이너 메모리 4GB·`shared_buffers` 1GB로 띄웁니다([ADR 0021](../../docs/decisions/0021-perf-postgres-memory.md)). 기본 `compose.yml`(512MB)과 결과를 비교할 때는 조건이 다르다고 적습니다. 금융 흐름 구성과 함께 띄우면 `mem_limit` 합계가 약 9GiB이므로 Docker 메모리를 10GiB 이상 둡니다. 결제 부하 시험(`compose.load.yml`)은 바꾸지 않습니다.
 - 프로파일: `small` 판매자 1,000·항목 1만 균등, `medium` 5,000·10만(상위 1%가 70%), `large` 2만·27만(상위 1%가 70%, 최대 판매자 10%). 판매자당 상품은 5개(최대 판매자 50개)이며 `--products-per-seller`로 고정합니다.
 - 회차마다 새 `batchDate`를 씁니다. 같은 날짜의 완료 실행은 다시 실행되지 않으며, 시드 밖의 지급 대상이 마감 전에 있으면 실행을 거절합니다.
 - `run.json`의 `phasesMs`는 `settlement.batch.seller.phase`(기존 확인·대상 상품 조회·커머스 지급 컨텍스트·선점 저장)의 실행 전후 차이입니다. 건너뛴 판매자는 Spring Batch의 chunk 재확인으로 두 번 기록됩니다. 백분위수는 히스토그램 bucket 상한입니다.
