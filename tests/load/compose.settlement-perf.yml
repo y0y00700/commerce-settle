@@ -3,6 +3,12 @@
 #     docker compose -f compose.yml -f tests/load/compose.settlement-perf.yml up -d --build --wait
 # 자격 파일은 `python3 -B tests/load/settlement_seed.py up`이 무작위로 만든다.
 services:
+  # 측정용 PostgreSQL shared_buffers·메모리(ADR 0021). 효과는 shared_buffers에서 나오므로 덮어쓸 때 빠뜨리지 않는다.
+  # command 전체를 덮어쓰므로 compose.yml의 시간대 설정을 함께 둔다.
+  # 이 뒤에 command를 덮어쓰는 overlay를 붙이면 shared_buffers도 그 overlay에 넣는다.
+  postgres:
+    command: [postgres, -c, timezone=Asia/Seoul, -c, log_timezone=Asia/Seoul, -c, shared_buffers=1GB]
+    mem_limit: 4g
   settlement:
     environment:
       SETTLEMENT_PERF_TRIGGER_ENABLED: 'true'

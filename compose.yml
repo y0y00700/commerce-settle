@@ -97,6 +97,7 @@ services:
     networks: [backend]
 
   postgres:
+    # tests/load/compose.settlement-perf.yml이 이 command를 복사해 덮어쓴다(ADR 0021). 바꾸면 함께 바꾼다.
     command: [postgres, -c, timezone=Asia/Seoul, -c, log_timezone=Asia/Seoul]
     build:
       context: .

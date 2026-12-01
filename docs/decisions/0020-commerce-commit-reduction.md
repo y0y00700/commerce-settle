@@ -1,7 +1,7 @@
 # Commerce 결제 이벤트 수신 직후 반영
 
 - 제안일: 2026-11-30
-- 상태: 채택 (2026-11-30, 개인 fork 개선 작업. 끔/켬 측정 뒤 결정). 스위치 기본값을 켬으로, Commerce Listener 동시성 기본값을 1 → 3으로 바꿈
+- 상태: 채택 (2026-11-30, 개인 fork 개선 작업. 끔/켬 측정 뒤 결정). 스위치 기본값을 켬으로, Commerce Listener 동시성 기본값을 1 → 3으로 바꿈. 측정 해석 정정(2026-12-01, 끝의 "정정")
 - 범위: Commerce의 Payment 이벤트 수신(`PaymentAccepted`와 주문 결과 `PaymentConfirmed`·`PaymentDeclined`·`PaymentCancelled`·`PaymentCancellationRejected`·`RefundAccepted`·`RefundCompleted`·`RefundFailed`)
 - 연결 문서: [ADR 0019](0019-payment-commit-reduction.md)(안 C), [Kafka 전달과 처리 용량](0005-kafka-event-delivery-and-capacity.md) "Inbox와 Worker", [서비스 흐름 조율](0011-service-workflow-coordination.md)
 
@@ -52,3 +52,12 @@ Payment(ADR 0019)와 같은 방식으로, Consumer가 받은 결제 이벤트를
 - **동시성만 올리면 적체가 Inbox 처리기로 옮겨 간다.** 두 끔 회차 모두 처리기(접수·결과 각 2슬롯)가 따라가지 못해 Inbox 대기가 gate 한도(60초)를 넘었고 2~3분 동안 신규 주문을 거절했다.
 - **켬은 두 회차 모두 거절이 없고 Inbox 대기가 없으며, lag은 동시성 1의 약 1/5이다.** 반영을 파티션 수만큼의 Consumer 스레드가 나눠 맡는다.
 - WALWrite 대기 비중(51~55%)과 주문 p95는 회차 차이 안이다. 다음 적체는 `settlement.v1` lag(켬 2회차 평균 1.2만 건)과 Payment 승인 작업·Outbox 대기에서 보인다.
+
+## 정정 (2026-12-01, ADR 0021)
+
+위 측정은 로컬 PostgreSQL 512MB · `shared_buffers` 128MB 조건이다(측정 시작 DB commerce 12.0GB · payment 12.4GB).
+
+- "WALWrite 대기 비중(51~55%)과 주문 p95는 회차 차이 안이다"는 커밋 수 감축의 지연 효과가 없다는 뜻이 아니라, 이 조건에서는 판단할 수 없었다는 뜻으로 읽는다. 이후 빈 DB에서 3회 연속 측정한 주문 p95는 512MB에서 76 → 146 → 236ms, 4GB · 1GB에서 11 → 12 → 14ms였다. 이 조건의 지연은 `shared_buffers` 부족(버퍼 밖 읽기·쓰기)이 크게 좌우했을 가능성이 높다. 컨테이너만 4GB(`shared_buffers` 128MB)로는 2·3회차가 512MB보다 나빴다(ADR 0021, 한 세트).
+- 채택 근거(켬에서 Commerce Inbox 지연과 주문 거절이 없고 `commerce.v1` lag이 동시성 1의 약 1/5)는 측정한 512MB 조건에서 유효하다. 4GB · `shared_buffers` 1GB에서 동시성만 올린 끔 회차의 Inbox 적체가 같은지는 다시 측정하지 않았다.
+
+근거: [ADR 0021](0021-perf-postgres-memory.md).
