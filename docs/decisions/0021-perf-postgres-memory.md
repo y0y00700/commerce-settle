@@ -3,7 +3,7 @@
 - 제안일: 2026-12-01
 - 상태: 제안 (개인 fork 개선 작업. 5개 설정 × 3회 실측 뒤 작성)
 - 범위: 로컬 정산·주문 측정 overlay(`tests/load/compose.settlement-perf.yml`)의 PostgreSQL 컨테이너. 기본 개발 환경(`compose.yml`), 결제 부하 overlay(`tests/load/compose.load.yml`, `payment_load.py`), ECS 성능 환경(`infra/ecs/performance.json`)은 바꾸지 않는다
-- 연결 문서: [ADR 0019](0019-payment-commit-reduction.md), [ADR 0020](0020-commerce-commit-reduction.md), [EC2 배포와 부하 시험](0013-ec2-deployment-and-load-test.md), [실험 데이터 초기화](0016-experimental-data-reset.md)
+- 연결 문서: [ADR 0018](0018-payout-backlog-and-order-admission.md), [ADR 0019](0019-payment-commit-reduction.md), [ADR 0020](0020-commerce-commit-reduction.md), [EC2 배포와 부하 시험](0013-ec2-deployment-and-load-test.md), [실험 데이터 초기화](0016-experimental-data-reset.md)
 
 ## 배경
 
@@ -73,8 +73,23 @@ ECS 성능 환경은 PostgreSQL 컨테이너 메모리가 4096MB다. 로컬 측�
 1. overlay 적용 뒤 `SHOW shared_buffers`가 1GB, 컨테이너 메모리 한도가 4GB인지 확인
 2. 위 실측 조건(빌드·구성·부하·빈 DB 3회 연속)에서 p95가 4GB · 1GB · 1GB 행의 범위인지 확인
 
+## 이 환경에서 다시 잰 트래픽 겹침 (S4, 2026-12-01)
+
+이 overlay(4GB · `shared_buffers` 1GB · `max_wal_size` 1GB)에서 정산 일배치와 주문 부하가 겹칠 때를 다시 쟀다. ADR 0018 검증 2(H4·H5·주문 p95 +20%)를 판정하는 측정이다. 빌드는 `perf/pg-memory-perf-env` `9bf1cc0`(코드는 `origin/main` `02d7333`과 같음, ADR 0018·0019·0020 포함).
+
+- 조건: 주문 80 TPS × 900초, 예열 60초, 배출 120초. 측정 시작 120초 뒤 일배치(S1-large) 시작. 지급 Worker와 정기 일배치는 끔. 라운드마다 `down -v`로 초기화한 뒤 A(주문 단독) → B(배치 단독) → C(겹침)를 3라운드
+- 3라운드 모두 정합성 통과, 주문 오류(결제 대행(PG) 모의 오류 제외) 0, 결제 확정 초당 80건. 신규 주문 접수 gate는 닫히지 않았다. ADR 0018 적용 전 2026-11-29 S4에서 배치가 gate를 닫던 문제는 재현되지 않았다
+- 배치 시간: 단독 159~186초 → 겹침 268~288초(약 1.6배). 지급 지연 알람(30분)보다 충분히 짧다
+- 주문 p95: A 3회 모두 11ms(같은 구간 편차 0) → 겹침 중 C 15ms(**+36%**). 정한 기준(+20%, 13.2ms)을 넘는다. p50은 8ms로 같고, p99는 15 → 118ms, 100ms 넘는 요청은 0.18 → 1.17%로 늘었다
+- H4(겹침 중 악화는 공유 PostgreSQL 쓰기 대기): **부분 지지.** 겹침 중 PostgreSQL 활성 표본에서 `LWLock:WALWrite` 비중이 22.7 → 31.7%로 가장 많이 늘었다. 같은 구간에 Commerce CPU도 58 → 72%로 올라 Commerce 쪽 경합과 나눠 보지는 못했다
+- H5(배치가 느려지는 것은 reserve 쪽이고 context는 덜함): **기각.** 단독 → 겹침에서 판매자 평균 context 단계가 +62%, reserve 단계가 +64%로 같은 비율로 늘었다
+- 판단: +20% 초과는 결과로 기록만 하고 이 ADR 범위에서는 고치지 않는다. 절대 지연이 낮아 4ms 차이가 36%로 나타났다. 다시 손본다면 첫 후보는 배치 쓰기 커밋 묶기(WAL 쓰기 경합)다. Commerce `settlement-context` 호출 부하 분리도 후보지만, H5 기각으로 context만 따로 느려진다는 근거는 없다
+
+원본: `tests/load/work/s4-final/`(Git 제외).
+
 ## 열린 항목
 
+- S4 겹침에서 주문 p95가 +36%로 기준(+20%)을 넘었다(위 절). 배치가 끝난 뒤에도 C p95가 16ms로 같은 구간 A(12ms)보다 높게 남고, C 3회 모두 마지막 1분에 p95가 31~44ms로 튀었다. 원인은 확인하지 않았다.
 - ECS 성능 환경에 `shared_buffers`를 넣을지: 로컬 4GB · 128MB 측정(위 표)으로 근거는 생겼다. `performance.json`·`render_ecs_data.py` 변경은 따로 정한다.
 - `shared_buffers` 1GB 효과가 사라지는 DB 크기와 그때의 `max_wal_size` 영향.
 - ADR 0019·0020 재측정: 4GB · `shared_buffers` 1GB 조건에서 스위치 끔/켬을 번갈아 처리량 한도·적체(Inbox 지연, Consumer lag)와 p95를 다시 볼지는 따로 정한다.
