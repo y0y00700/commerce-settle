@@ -25,6 +25,14 @@ public interface PaymentAcceptanceInbox {
   void saveResult(
       EventEnvelope<com.fasterxml.jackson.databind.JsonNode> event, Source source, Instant now);
 
+  /**
+   * 수신 직후 반영용(ADR 0020): 처리기 깨우기 신호 없이 WAITING으로 저장하고 새로 넣은 행의 ID를 돌려준다. 재전달(같은 본문)이나 본문 충돌이면 비어
+   * 있다. 호출한 트랜잭션이 끝나기 전까지 다른 처리기는 이 행을 볼 수 없다.
+   */
+  default Optional<UUID> saveForApply(EventEnvelope<?> event, Source source, Instant now) {
+    throw new UnsupportedOperationException();
+  }
+
   Optional<WaitingResult> claimResult(UUID eventId, Instant now);
 
   record WaitingResult(

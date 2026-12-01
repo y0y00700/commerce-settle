@@ -23,10 +23,13 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
 @Service
 public class OrderResultService {
+  private static final org.slf4j.Logger LOG =
+      org.slf4j.LoggerFactory.getLogger(OrderResultService.class);
   private AsyncObservation observations = AsyncObservation.NOOP;
   private final PaymentAcceptanceInbox inbox;
   private final OrderRepository orders;
@@ -73,6 +76,59 @@ public class OrderResultService {
     inbox.saveResult(event, source, clock.instant());
   }
 
+  /**
+   * 수신 직후 반영(ADR 0020): 원본 저장과 주문 반영을 한 트랜잭션으로 커밋한다. 재전달·본문 충돌은 저장 결과만 남긴다. 반영이 예외로 롤백되면 처리기 실패 기록과
+   * 같은 상태(도메인 충돌은 수동 확인, 그 밖은 시도 1회·1초 뒤 재시도)로 원본만 저장해 처리기에 넘긴다. 바깥 트랜잭션 안에서는 부르지 않는다.
+   */
+  public void applyOnReceive(EventEnvelope<JsonNode> event, PaymentAcceptanceInbox.Source source) {
+    if (TransactionSynchronizationManager.isActualTransactionActive())
+      throw new IllegalStateException("applyOnReceive must run outside a transaction");
+    var now = clock.instant();
+    var scope = new AtomicReference<AsyncObservation.Scope>(AsyncObservation.Scope.NOOP);
+    try {
+      transactions.executeWithoutResult(
+          status -> {
+            var saved = inbox.saveForApply(event, source, now);
+            if (saved.isEmpty()) return;
+            scope.set(
+                observations.start(
+                    "commerce.inbox.result",
+                    observations.capture(),
+                    Map.of(
+                        "event.id", event.eventId().toString(), "inbox.id", saved.get().toString()),
+                    null));
+            applyRow(new PaymentAcceptanceInbox.WaitingResult(saved.get(), event));
+          });
+    } catch (RuntimeException e) {
+      scope.get().error(e);
+      // 실패 인계 행의 trace_parent가 실패한 반영 구간이 아니라 수신 구간을 가리키게 먼저 닫는다.
+      scope.get().close();
+      try {
+        transactions.executeWithoutResult(
+            status ->
+                inbox
+                    .saveForApply(event, source, now)
+                    .ifPresent(
+                        id -> {
+                          if (e instanceof ResultConflictException)
+                            inbox.review(id, "ORDER_RESULT_CONFLICT", now);
+                          else inbox.retry(id, "ORDER_RESULT_APPLY_FAILED", now);
+                        }));
+      } catch (RuntimeException saveFailure) {
+        saveFailure.addSuppressed(e);
+        throw saveFailure;
+      }
+      LOG.warn(
+          "Order result on receive deferred: eventId={}, errorCode={}",
+          event.eventId(),
+          e instanceof ResultConflictException
+              ? "ORDER_RESULT_CONFLICT"
+              : "ORDER_RESULT_APPLY_FAILED");
+    } finally {
+      scope.get().close();
+    }
+  }
+
   public boolean processNext() {
     return processEvent(null);
   }
@@ -98,25 +154,7 @@ public class OrderResultService {
                             "inbox.id",
                             row.id().toString()),
                         row.timing()));
-                var p = row.event().payload();
-                var order = orders.findLockedById(id(p, "orderId"));
-                if (order.isEmpty()) {
-                  inbox.retry(row.id(), "ORDER_NOT_FOUND", clock.instant());
-                  return true;
-                }
-                try {
-                  if (!apply(order.get(), row.event())) {
-                    inbox.retry(row.id(), "ORDER_PREDECESSOR_NOT_READY", clock.instant());
-                    return true;
-                  }
-                } catch (OrderStateException
-                    | IllegalArgumentException
-                    | InvalidReservationTransitionException e) {
-                  // 도메인 검사는 부작용 전에 완료한다. 실패한 변경은 트랜잭션 전체를 롤백한다.
-                  // 예약의 금지된 전이는 다시 실행해도 같은 결과이므로 재시도 없이 수동 확인으로 넘긴다.
-                  throw new ResultConflictException();
-                }
-                inbox.applied(row.id(), order.get().getId(), clock.instant());
+                applyRow(row);
                 return true;
               }));
     } catch (RuntimeException e) {
@@ -263,6 +301,32 @@ public class OrderResultService {
               refundId, payment, o.getId(), o.getVersion()));
     }
     return true;
+  }
+
+  /**
+   * 선점했거나 이 트랜잭션에서 저장한 WAITING 결과를 주문에 반영한다. 선행 미도착은 같은 트랜잭션에서 재시도로 기록하고, 도메인 충돌은 {@link
+   * ResultConflictException}으로 트랜잭션 전체를 롤백한다.
+   */
+  private void applyRow(PaymentAcceptanceInbox.WaitingResult row) {
+    var p = row.event().payload();
+    var order = orders.findLockedById(id(p, "orderId"));
+    if (order.isEmpty()) {
+      inbox.retry(row.id(), "ORDER_NOT_FOUND", clock.instant());
+      return;
+    }
+    try {
+      if (!apply(order.get(), row.event())) {
+        inbox.retry(row.id(), "ORDER_PREDECESSOR_NOT_READY", clock.instant());
+        return;
+      }
+    } catch (OrderStateException
+        | IllegalArgumentException
+        | InvalidReservationTransitionException e) {
+      // 도메인 검사는 부작용 전에 완료한다. 실패한 변경은 트랜잭션 전체를 롤백한다.
+      // 예약의 금지된 전이는 다시 실행해도 같은 결과이므로 재시도 없이 수동 확인으로 넘긴다.
+      throw new ResultConflictException();
+    }
+    inbox.applied(row.id(), order.get().getId(), clock.instant());
   }
 
   private void auditRefund(

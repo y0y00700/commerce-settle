@@ -18,8 +18,11 @@ public class PaymentAcceptedConfiguration {
   PaymentAcceptedListener paymentAcceptedListener(
       ObjectMapper mapper,
       PaymentAcceptedService service,
-      com.commercesettle.commerce.application.service.OrderResultService results) {
-    return new PaymentAcceptedListener(mapper, service, results);
+      com.commercesettle.commerce.application.service.OrderResultService results,
+      @Value("${app.kafka.payment-accepted.apply-on-receive:true}") boolean applyOnReceive) {
+    var listener = new PaymentAcceptedListener(mapper, service, results);
+    listener.applyOnReceive(applyOnReceive);
+    return listener;
   }
 
   @Bean

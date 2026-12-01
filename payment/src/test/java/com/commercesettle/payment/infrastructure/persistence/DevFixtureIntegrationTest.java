@@ -31,6 +31,8 @@ import org.testcontainers.kafka.KafkaContainer;
     properties = {
       "management.tracing.enabled=false",
       "app.dev-fixtures.enabled=true",
+      // 처리기 재개를 보므로 수신 이벤트가 WAITING으로 남는 경로로 고정한다.
+      "app.payment-request-processor.apply-on-receive=false",
       "app.internal-auth.senders.gateway.current=test-gateway-credential-0123456789abcdef0123"
     })
 @Testcontainers

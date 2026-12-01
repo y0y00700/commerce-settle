@@ -15,6 +15,24 @@ public interface InboxStore {
   void saveWaiting(EventEnvelope<?> event, Source source);
 
   /**
+   * 수신 직후 반영(ADR 0019)용. 원본을 처리기가 선점한 것과 같은 상태(시도 1회, 임대 만료까지 미룸)로 저장하고 선점 결과를 돌려준다. 같은 이벤트가 이미 있으면
+   * {@link #saveWaiting}처럼 중복·충돌만 처리하고 빈 값을 돌려준다. 호출 트랜잭션에서 바로 반영한다.
+   */
+  default Optional<WaitingInboxEvent> saveClaimed(
+      EventEnvelope<?> event, Source source, Instant now, Instant leaseUntil) {
+    throw new UnsupportedOperationException("saveClaimed");
+  }
+
+  /**
+   * 수신 직후 반영이 롤백된 이벤트를 처리기 경로의 실패 기록과 같은 상태(시도 1회, 사유, retryAt에 다시 처리할 WAITING)로 저장한다. 같은 이벤트가 이미
+   * 있으면 {@link #saveWaiting}처럼 처리한다.
+   */
+  default void saveRetry(
+      EventEnvelope<?> event, Source source, String errorCode, Instant retryAt, Instant now) {
+    throw new UnsupportedOperationException("saveRetry");
+  }
+
+  /**
    * 처리 시각이 된 WAITING 하나를 선점한다. 시도 횟수를 늘리고 다음 처리 시각을 leaseUntil로 미루므로, 호출 트랜잭션이 커밋된 뒤에는 처리 결과나 실패를
    * 기록하기 전까지 다른 처리기가 다시 선점하지 않는다. 한 번에 한 행만 다룬다. 이미 maxAttempts번 시도한 행과 원문을 읽을 수 없는 행은 사유와 함께
    * REVIEW_REQUIRED로 남기고 {@link InboxClaim.Reviewed}를 돌려준다. 다른 처리기가 잠근 행은 건너뛴다.

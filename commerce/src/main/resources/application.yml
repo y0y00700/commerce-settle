@@ -69,7 +69,8 @@ spring:
     listener:
       observation-enabled: true
       ack-mode: manual_immediate
-      concurrency: ${COMMERCE_KAFKA_LISTENER_CONCURRENCY:1}
+      # 구독 토픽의 파티션 수(3)만큼 읽는다. 결제 이벤트를 수신 직후 반영하므로 파티션마다 한 스레드가 반영까지 맡는다(ADR 0020).
+      concurrency: ${COMMERCE_KAFKA_LISTENER_CONCURRENCY:3}
       missing-topics-fatal: true
   # 오류 응답의 검증 사유를 다른 응답 문구와 같은 한국어로 고정한다.
   web:
@@ -151,6 +152,10 @@ app:
   kafka:
     payment-accepted:
       enabled: ${APP_KAFKA_PAYMENT_ACCEPTED_ENABLED:false}
+      # 켜면 결제 접수·결과 이벤트를 Consumer가 받은 트랜잭션에서 바로 반영한다(수신·반영 2커밋 → 1커밋).
+      # 반영이 실패하면 처리기 실패 기록과 같은 WAITING(또는 충돌은 REVIEW_REQUIRED)으로 넘긴다(ADR 0020).
+      # 반영이 Consumer 스레드에서 돌므로 COMMERCE_KAFKA_LISTENER_CONCURRENCY를 파티션 수(3)에 맞춘다. 끄면 처리기가 모두 반영한다.
+      apply-on-receive: ${COMMERCE_APPLY_ON_RECEIVE:true}
   order-workflow:
     enabled: ${APP_ORDER_WORKFLOW_ENABLED:false}
     # 판매자 없는 실험실에서만 켠다. 배송·환불·구매확정 기한은 유지한다.

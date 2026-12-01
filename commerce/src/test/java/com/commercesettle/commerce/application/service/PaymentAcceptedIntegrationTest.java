@@ -70,6 +70,8 @@ import org.testcontainers.kafka.KafkaContainer;
       "app.auth.password-reset.delivery-key=payment-accepted-test-delivery-key-32bytes",
       "app.address.encryption-key=payment-accepted-test-address-key-32bytes",
       "app.kafka.payment-accepted.enabled=true",
+      // 실제 Kafka 수신이 WAITING으로 인계되고 처리기가 반영하는 경로를 본다. 수신 직후 반영은 서비스를 직접 불러 검증한다.
+      "app.kafka.payment-accepted.apply-on-receive=false",
       "app.internal-auth.senders.gateway.current="
           + PaymentAcceptedIntegrationTest.GATEWAY_CREDENTIAL,
       "spring.kafka.consumer.auto-offset-reset=earliest"
@@ -566,6 +568,275 @@ class PaymentAcceptedIntegrationTest {
                 String.class,
                 f.id()))
         .isEqualTo("CONSUMED");
+  }
+
+  @Test
+  @DisplayName("수신 직후 반영은 원본 저장과 주문 연결을 한 커밋으로 남기고 재전달은 다시 반영하지 않는다")
+  void appliesLinkOnReceiveInOneCommit() throws Exception {
+    var f = order();
+    var event = event(f, UUID.randomUUID(), 0, f.cycle());
+
+    applyOnReceive(event, 0);
+
+    assertThat(get(f).path("paymentId").asText()).isEqualTo(event.payload().paymentId().toString());
+    assertThat(
+            jdbc.queryForMap(
+                "select status,attempts,result_ref from commerce.inbox where event_id=?",
+                event.eventId()))
+        .containsEntry("status", "APPLIED")
+        .containsEntry("attempts", 1)
+        .containsEntry("result_ref", f.id());
+    assertThat(
+            jdbc.queryForList(
+                "select xmin::text from commerce.inbox where event_id=? union select xmin::text from commerce.orders where id=?",
+                String.class,
+                event.eventId(),
+                f.id()))
+        .hasSize(1);
+    var persisted =
+        jdbc.queryForMap(
+            "select o.version,o.updated_at,i.version as inbox_version from commerce.orders o, commerce.inbox i where o.id=? and i.event_id=?",
+            f.id(),
+            event.eventId());
+
+    applyOnReceive(event, 7);
+
+    assertThat(
+            jdbc.queryForMap(
+                "select o.version,o.updated_at,i.version as inbox_version from commerce.orders o, commerce.inbox i where o.id=? and i.event_id=?",
+                f.id(),
+                event.eventId()))
+        .isEqualTo(persisted);
+    assertThat(service.processEvent(event.eventId())).isFalse();
+    assertInventory(f);
+  }
+
+  @Test
+  @DisplayName("수신 직후 반영이 실패하면 전부 롤백하고 처리기 실패 기록과 같은 대기로 넘긴 뒤 처리기가 이어서 반영한다")
+  void handsFailedLinkOnReceiveToProcessor() throws Exception {
+    var f = order();
+    var event = event(f, UUID.randomUUID(), 0, f.cycle());
+    jdbc.execute(
+        "CREATE FUNCTION commerce.reject_receive_apply() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.status='APPLIED' THEN RAISE EXCEPTION 'injected'; END IF; RETURN NEW; END $$");
+    jdbc.execute(
+        "CREATE TRIGGER reject_receive_apply BEFORE UPDATE ON commerce.inbox FOR EACH ROW EXECUTE FUNCTION commerce.reject_receive_apply()");
+    try {
+      applyOnReceive(event, 0);
+    } finally {
+      jdbc.execute("DROP TRIGGER reject_receive_apply ON commerce.inbox");
+      jdbc.execute("DROP FUNCTION commerce.reject_receive_apply()");
+    }
+    assertThat(get(f).path("paymentId").isNull()).isTrue();
+    assertThat(get(f).path("version").asLong()).isZero();
+    var row =
+        jdbc.queryForMap(
+            "select status,attempts,last_error_code,next_run_at from commerce.inbox where event_id=?",
+            event.eventId());
+    assertThat(row)
+        .containsEntry("status", "WAITING")
+        .containsEntry("attempts", 1)
+        .containsEntry("last_error_code", "PAYMENT_LINK_APPLY_FAILED");
+    assertThat(((java.sql.Timestamp) row.get("next_run_at")).toInstant())
+        .isEqualTo(NOW.plusSeconds(1));
+
+    clock.time.set(NOW.plusSeconds(1));
+    assertThat(service.processEvent(event.eventId())).isTrue();
+    assertThat(get(f).path("paymentId").asText()).isEqualTo(event.payload().paymentId().toString());
+    assertThat(
+            jdbc.queryForObject(
+                "select attempts from commerce.inbox where event_id=?",
+                Integer.class,
+                event.eventId()))
+        .isEqualTo(2);
+    assertInventory(f);
+  }
+
+  @Test
+  @DisplayName("수신 직후 반영에서 주문이 없으면 처리기와 같은 재시도 대기로 남긴다")
+  void defersMissingOrderOnReceive() throws Exception {
+    var missing = new Fixture(UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID(), null);
+    var event = event(missing, UUID.randomUUID(), 0, missing.cycle());
+
+    applyOnReceive(event, 0);
+
+    var row =
+        jdbc.queryForMap(
+            "select status,attempts,last_error_code,next_run_at from commerce.inbox where event_id=?",
+            event.eventId());
+    assertThat(row)
+        .containsEntry("status", "WAITING")
+        .containsEntry("attempts", 1)
+        .containsEntry("last_error_code", "ORDER_NOT_FOUND");
+    assertThat(((java.sql.Timestamp) row.get("next_run_at")).toInstant())
+        .isEqualTo(NOW.plusSeconds(1));
+  }
+
+  @Test
+  @DisplayName("수신 직후 반영에서도 같은 이벤트 ID의 다른 원문은 충돌로만 남기고 원래 반영을 바꾸지 않는다")
+  void preservesConflictingBodyOnReceive() throws Exception {
+    var f = order();
+    var event = event(f, UUID.randomUUID(), 0, f.cycle());
+    applyOnReceive(event, 0);
+    UUID otherPayment = UUID.randomUUID();
+    var conflict =
+        new EventEnvelope<>(
+            event.eventId(),
+            event.eventType(),
+            1,
+            event.occurredAt(),
+            otherPayment,
+            0,
+            new PaymentAcceptedPayload(otherPayment, f.id(), 0, f.cycle()));
+
+    applyOnReceive(conflict, 1);
+
+    assertThat(
+            jdbc.queryForObject(
+                "select count(*) from commerce.inbox_conflicts where event_id=?",
+                Long.class,
+                event.eventId()))
+        .isEqualTo(1);
+    assertThat(get(f).path("paymentId").asText()).isEqualTo(event.payload().paymentId().toString());
+    assertThat(
+            jdbc.queryForObject(
+                "select status from commerce.inbox where event_id=?",
+                String.class,
+                event.eventId()))
+        .isEqualTo("APPLIED");
+  }
+
+  @Test
+  @DisplayName("결제 확정을 수신 직후 반영하면 주문·재고·Inbox가 한 커밋이고, 금액 충돌은 주문을 바꾸지 않고 수동 확인으로 남긴다")
+  void appliesConfirmedResultOnReceive() throws Exception {
+    var f = order();
+    var accepted = event(f, UUID.randomUUID(), 0, f.cycle());
+    applyOnReceive(accepted, 0);
+    var payment = accepted.payload().paymentId();
+
+    var mismatch = confirmed(f, payment);
+    ((com.fasterxml.jackson.databind.node.ObjectNode) mismatch.payload()).put("grossAmount", 1);
+    results.applyOnReceive(mismatch, new Source(TOPIC, 0, 1, mapper.writeValueAsBytes(mismatch)));
+    assertThat(get(f).path("status").asText()).isEqualTo("PAYMENT_PENDING");
+    assertThat(
+            jdbc.queryForMap(
+                "select status,attempts,last_error_code from commerce.inbox where event_id=?",
+                mismatch.eventId()))
+        .containsEntry("status", "REVIEW_REQUIRED")
+        .containsEntry("attempts", 1)
+        .containsEntry("last_error_code", "ORDER_RESULT_CONFLICT");
+    assertInventory(f);
+
+    var event = confirmed(f, payment);
+    results.applyOnReceive(event, new Source(TOPIC, 0, 2, mapper.writeValueAsBytes(event)));
+
+    assertThat(get(f).path("status").asText()).isEqualTo("PAID");
+    assertThat(
+            jdbc.queryForObject(
+                "select status from commerce.inbox where event_id=?",
+                String.class,
+                event.eventId()))
+        .isEqualTo("APPLIED");
+    assertThat(
+            jdbc.queryForList(
+                "select xmin::text from commerce.inbox where event_id=? union select xmin::text from commerce.orders where id=? union select xmin::text from commerce.inventory_reservations where order_id=?",
+                String.class,
+                event.eventId(),
+                f.id(),
+                f.id()))
+        .hasSize(1);
+    assertThat(results.processEvent(event.eventId())).isFalse();
+  }
+
+  @Test
+  @DisplayName("결제 결과의 수신 직후 반영이 실패하면 롤백 후 재시도 대기로 넘기고 처리기가 이어서 반영한다")
+  void handsFailedResultOnReceiveToProcessor() throws Exception {
+    var f = order();
+    var accepted = event(f, UUID.randomUUID(), 0, f.cycle());
+    applyOnReceive(accepted, 0);
+    var event = confirmed(f, accepted.payload().paymentId());
+    jdbc.execute(
+        "CREATE FUNCTION commerce.reject_result_apply() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.status='APPLIED' THEN RAISE EXCEPTION 'injected'; END IF; RETURN NEW; END $$");
+    jdbc.execute(
+        "CREATE TRIGGER reject_result_apply BEFORE UPDATE ON commerce.inbox FOR EACH ROW EXECUTE FUNCTION commerce.reject_result_apply()");
+    try {
+      results.applyOnReceive(event, new Source(TOPIC, 0, 1, mapper.writeValueAsBytes(event)));
+    } finally {
+      jdbc.execute("DROP TRIGGER reject_result_apply ON commerce.inbox");
+      jdbc.execute("DROP FUNCTION commerce.reject_result_apply()");
+    }
+    assertThat(get(f).path("status").asText()).isEqualTo("PAYMENT_PENDING");
+    assertInventory(f);
+    var row =
+        jdbc.queryForMap(
+            "select status,attempts,last_error_code,next_run_at from commerce.inbox where event_id=?",
+            event.eventId());
+    assertThat(row)
+        .containsEntry("status", "WAITING")
+        .containsEntry("attempts", 1)
+        .containsEntry("last_error_code", "ORDER_RESULT_APPLY_FAILED");
+    assertThat(((java.sql.Timestamp) row.get("next_run_at")).toInstant())
+        .isEqualTo(NOW.plusSeconds(1));
+
+    clock.time.set(NOW.plusSeconds(1));
+    assertThat(results.processEvent(event.eventId())).isTrue();
+    assertThat(get(f).path("status").asText()).isEqualTo("PAID");
+  }
+
+  @Test
+  @DisplayName("수신 직후 반영은 바깥 트랜잭션 안에서 부르면 거부한다")
+  void rejectsApplyOnReceiveInsideTransaction() throws Exception {
+    var f = order();
+    var event = event(f, UUID.randomUUID(), 0, f.cycle());
+    var source = new Source(TOPIC, 0, 0, mapper.writeValueAsBytes(event));
+    org.assertj.core.api.Assertions.assertThatThrownBy(
+            () ->
+                new TransactionTemplate(manager)
+                    .executeWithoutResult(status -> service.applyOnReceive(event, source)))
+        .isInstanceOf(IllegalStateException.class);
+    assertThat(
+            jdbc.queryForObject(
+                "select count(*) from commerce.inbox where event_id=?",
+                Long.class,
+                event.eventId()))
+        .isZero();
+  }
+
+  private EventEnvelope<JsonNode> confirmed(Fixture f, UUID payment) {
+    var p = mapper.createObjectNode();
+    for (var field :
+        List.of(
+            "buyerId",
+            "sellerId",
+            "productId",
+            "grossAmount",
+            "couponAmount",
+            "totalAmount",
+            "mileageAmount",
+            "externalAmount",
+            "sellerCouponAmount",
+            "platformCouponAmount",
+            "settlementBaseAmount")) p.set(field, f.original().required(field));
+    p.put("orderId", f.id().toString())
+        .put("paymentId", payment.toString())
+        .put("paymentCycleId", f.cycle().toString())
+        .put("orderVersion", 0)
+        .put("policyVersion", "order-regular-v1")
+        .put("confirmedAt", NOW.atZone(ZoneId.of("Asia/Seoul")).toOffsetDateTime().toString())
+        .put("feeAmount", 1500)
+        .put("sellerNetAmount", 8500);
+    return new EventEnvelope<JsonNode>(
+        UUID.randomUUID(),
+        "PaymentConfirmed",
+        1,
+        NOW.atZone(ZoneId.of("Asia/Seoul")).toOffsetDateTime(),
+        payment,
+        1,
+        p);
+  }
+
+  private void applyOnReceive(EventEnvelope<PaymentAcceptedPayload> event, long offset)
+      throws Exception {
+    service.applyOnReceive(event, new Source(TOPIC, 0, offset, mapper.writeValueAsBytes(event)));
   }
 
   @Autowired OrderRepository orders;

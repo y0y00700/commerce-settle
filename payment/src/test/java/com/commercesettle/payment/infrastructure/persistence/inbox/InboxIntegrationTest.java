@@ -44,6 +44,9 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 
 @Testcontainers
 @SpringJUnitConfig(InboxIntegrationTest.Config.class)
+// 수신 인계(WAITING 저장)만 본다. 수신 직후 반영은 PaymentRequestProcessingIntegrationTest가 검증한다.
+@org.springframework.test.context.TestPropertySource(
+    properties = "app.payment-request-processor.apply-on-receive=false")
 @DirtiesContext
 @Timeout(60)
 class InboxIntegrationTest {

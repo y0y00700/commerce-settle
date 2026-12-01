@@ -9,6 +9,7 @@ import com.commercesettle.payment.application.event.PaymentCancellationResultPay
 import com.commercesettle.payment.application.event.PaymentConfirmedPayload;
 import com.commercesettle.payment.application.port.InboxClaim;
 import com.commercesettle.payment.application.port.InboxStore;
+import com.commercesettle.payment.application.port.OrderPaymentRequestAcceptor;
 import com.commercesettle.payment.application.port.PaymentEventOutbox;
 import com.commercesettle.payment.application.port.PaymentProcessingObservation;
 import com.commercesettle.payment.application.port.PaymentProcessingObservation.Queue;
@@ -44,6 +45,7 @@ import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.support.TransactionOperations;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 /**
  * WAITING Inbox의 결제 요청을 검사해 결제·마일리지 예약·승인 작업을 만들고 처리 결과를 기록한다. 마일리지 전액 결제는 같은 트랜잭션에서 차감·확정한다. 환불
@@ -132,6 +134,56 @@ public class ApplyOrderPaymentRequestService {
   public boolean processEvent(UUID eventId) {
     return processClaimed(
         now -> inbox.claimWaitingEvent(eventId, now, now.plus(lease), MAX_ATTEMPTS));
+  }
+
+  /**
+   * 수신 직후 반영(ADR 0019). Consumer가 받은 이벤트를 선점한 상태로 저장하고 같은 트랜잭션에서 반영한다. 수신 저장·선점·반영 세 커밋이 하나가 된다.
+   * ADR 0005의 "Inbox와 로컬 업무 반영을 같은 DB 트랜잭션으로 저장한 뒤 offset 커밋"에 해당하며 외부 호출은 없다. 반영이 실패하면 저장까지 롤백되므로,
+   * 처리기 경로의 실패 기록과 같은 상태(시도 1회, 사유, 1초 뒤 재처리)로 원본만 다시 저장해 처리기에 넘긴다. 이 저장마저 실패하면 예외를 던져 offset을 커밋하지
+   * 않는다.
+   */
+  public void applyOnReceive(EventEnvelope<?> event, OrderPaymentRequestAcceptor.Source source) {
+    // 바깥 트랜잭션에 합류하면 반영 실패가 바깥을 rollback-only로 만들어 실패 인계 저장까지 함께 사라진다.
+    if (TransactionSynchronizationManager.isActualTransactionActive()) {
+      throw new IllegalStateException("applyOnReceive must run outside a transaction");
+    }
+    Instant now = clock.instant();
+    try {
+      observations.observe(
+          Stage.INBOX_APPLY,
+          () ->
+              transactions.executeWithoutResult(
+                  status -> {
+                    Optional<WaitingInboxEvent> saved =
+                        inbox.saveClaimed(event, source, now, now.plus(lease));
+                    if (saved.isEmpty()) {
+                      // 이미 받은 이벤트다. 기존 행의 처리 결과를 따른다.
+                      return;
+                    }
+                    observations.identify("event.id", event.eventId());
+                    observations.identify("inbox.id", saved.get().inboxId());
+                    inbox.lockOrder(saved.get().lockKey());
+                    process(saved, now);
+                  }));
+    } catch (RuntimeException exception) {
+      Instant retry = now.plus(PaymentRetryPolicy.delayAfter(1));
+      try {
+        transactions.executeWithoutResult(
+            status -> inbox.saveRetry(event, source, PROCESSING_FAILED, retry, now));
+      } catch (RuntimeException saveFailure) {
+        saveFailure.addSuppressed(exception);
+        throw saveFailure;
+      }
+      processingRetry
+          .at(LOG)
+          .setCause(exception)
+          .addKeyValue("event", "payment.accept")
+          .addKeyValue("eventId", event.eventId())
+          .addKeyValue("attempts", 1)
+          .addKeyValue("result", "WAITING")
+          .addKeyValue("errorCode", PROCESSING_FAILED)
+          .log("Payment request processing on receive failed; handed to processor");
+    }
   }
 
   private boolean processClaimed(Function<Instant, Optional<InboxClaim>> claim) {

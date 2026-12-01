@@ -71,16 +71,26 @@ public class JdbcPaymentAcceptanceInbox implements PaymentAcceptanceInbox {
 
   @Override
   public void saveWaiting(EventEnvelope<PaymentAcceptedPayload> event, Source source, Instant now) {
-    save(event, source, now);
+    if (save(event, source, now) != null) wake(event);
   }
 
   @Override
   public void saveResult(
       EventEnvelope<com.fasterxml.jackson.databind.JsonNode> event, Source source, Instant now) {
-    save(event, source, now);
+    if (save(event, source, now) != null) wake(event);
   }
 
-  private void save(EventEnvelope<?> event, Source source, Instant now) {
+  @Override
+  public Optional<UUID> saveForApply(EventEnvelope<?> event, Source source, Instant now) {
+    return Optional.ofNullable(save(event, source, now));
+  }
+
+  private void wake(EventEnvelope<?> event) {
+    events.publishEvent(new PaymentWorkAvailable(event.eventType().equals("PaymentAccepted")));
+  }
+
+  /** 새로 넣은 행의 ID. 재전달이나 본문 충돌이면 null. */
+  private UUID save(EventEnvelope<?> event, Source source, Instant now) {
     byte[] body = source.body();
     try {
       EventEnvelope<com.fasterxml.jackson.databind.JsonNode> decoded =
@@ -103,8 +113,9 @@ public class JdbcPaymentAcceptanceInbox implements PaymentAcceptanceInbox {
     } catch (IOException exception) {
       throw new IllegalArgumentException("Invalid inbox source body");
     }
+    UUID id = UUID.randomUUID();
     var params =
-        new MapSqlParameterSource("id", UUID.randomUUID())
+        new MapSqlParameterSource("id", id)
             .addValue("consumer", consumer)
             .addValue("eventId", event.eventId())
             .addValue("type", event.eventType())
@@ -131,10 +142,7 @@ public class JdbcPaymentAcceptanceInbox implements PaymentAcceptanceInbox {
         ON CONFLICT (consumer,event_id) DO NOTHING
         """,
             params);
-    if (inserted == 1) {
-      events.publishEvent(new PaymentWorkAvailable(event.eventType().equals("PaymentAccepted")));
-      return;
-    }
+    if (inserted == 1) return id;
     var original =
         jdbc.queryForObject(
             "SELECT id,raw_body FROM commerce.inbox WHERE consumer=:consumer AND event_id=:eventId",
@@ -144,7 +152,7 @@ public class JdbcPaymentAcceptanceInbox implements PaymentAcceptanceInbox {
       throw new IllegalStateException("Existing inbox record was not visible");
     }
     if (Arrays.equals(original.body(), body)) {
-      return;
+      return null;
     }
     params.addValue("inboxId", original.id()).addValue("conflictId", UUID.randomUUID());
     // 충돌 행까지 커밋한 뒤 반환한다. 원래 Inbox·업무 결과를 덮어쓰지 않는다.
@@ -156,6 +164,7 @@ public class JdbcPaymentAcceptanceInbox implements PaymentAcceptanceInbox {
         ON CONFLICT (consumer,event_id,source_topic,source_partition,source_offset) DO NOTHING
         """,
         params);
+    return null;
   }
 
   @Override

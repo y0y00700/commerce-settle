@@ -1052,7 +1052,7 @@ Listener·Outbox를 활성화했을 때의 기본 동시성·연결 풀은 다�
 
 | 앱 | Listener 동시성 | Outbox 미완료 발행 상한 | JDBC 풀 |
 | --- | --- | --- | --- |
-| Commerce | 1 | 8 | 10 |
+| Commerce | 3 | 8 | 10 |
 | Payment | 3 | 32 | 20 |
 | Settlement | 1 | 8 | 10 |
 | Finance Mock | — | — | 5 |
@@ -1061,7 +1061,7 @@ Payment의 결제 요청 처리기는 3슬롯·묶음 100건, 승인 Worker는 �
 
 Commerce·Payment·Settlement는 자기 원본 토픽 `commerce-settle.<서비스>.v1`을 생성합니다. 소비자별 DLT는 `commerce-settle.<소비자>.v1.dlt`이며 소비자는 `commerce`, `commerce-notifications`, `payment`, `settlement`입니다. 모두 파티션 3개·복제 1개이고 원본은 24시간, DLT는 7일 보존합니다. Payment·Settlement의 명시적 원문 격리·DLT 발행 경로는 아래에 설명하며 다른 소비자는 토픽만 준비한 상태입니다. 기존 토픽 설정이 다르면 smoke가 실패하므로 실제 값을 대조해야 합니다.
 
-Payment 요청 처리기는 `PAYMENT_ROLE=worker`와 `app.payment-request-processor.enabled=true`로 켭니다. 기본 동시성 3·묶음 100건이며 승인·Outbox와 공유하는 JDBC 풀을 함께 조정합니다. 신규 Inbox 커밋이 로컬 슬롯 하나를 깨우고, 기동·기본 1초 복구 조회가 모든 슬롯을 깨웁니다. 오류 슬롯은 복구 조회 전까지 추가 저장 신호로 재실행하지 않습니다. 원문 인계·대기·결과 반영은 [Inbox 계약](data-model.md#inbox)을 따릅니다. 설정 원문은 [Payment 구성](../payment/src/main/resources/application.yml)을 확인합니다.
+Payment 요청 처리기는 `PAYMENT_ROLE=worker`와 `app.payment-request-processor.enabled=true`로 켭니다. 기본 동시성 3·묶음 100건이며 승인·Outbox와 공유하는 JDBC 풀을 함께 조정합니다. 신규 Inbox 커밋이 로컬 슬롯 하나를 깨우고, 기동·기본 1초 복구 조회가 모든 슬롯을 깨웁니다. 오류 슬롯은 복구 조회 전까지 추가 저장 신호로 재실행하지 않습니다. 결제 요청과 구매 적립 예정·확정은 기본적으로 Consumer가 받은 트랜잭션에서 바로 반영하고(`PAYMENT_APPLY_ON_RECEIVE`, 기본 `true`, [ADR 0019](decisions/0019-payment-commit-reduction.md)), 반영이 실패한 건과 취소·환불 이벤트는 처리기가 맡습니다. Commerce도 결제 접수·결과 이벤트를 같은 방식으로 반영합니다(`COMMERCE_APPLY_ON_RECEIVE`, 기본 `true`, [ADR 0020](decisions/0020-commerce-commit-reduction.md)). 반영이 Consumer 스레드에서 돌므로 `COMMERCE_KAFKA_LISTENER_CONCURRENCY`(기본 3)를 파티션 수에 맞춥니다. 원문 인계·대기·결과 반영은 [Inbox 계약](data-model.md#inbox)을 따릅니다. 설정 원문은 [Payment 구성](../payment/src/main/resources/application.yml)을 확인합니다.
 
 `app.outbox.enabled`와 `app.kafka.order-payment-requested.enabled`는 기본 `false`입니다. 빈 개발 DB에 서비스별 초기 SQL을 적용하고 아래 신규 그룹 초기화를 마친 뒤 각각 활성화합니다. 수신 구현 Bean이 없으면 활성화한 Listener는 시작에 실패합니다. 테스트 대역을 운영 구현으로 등록하지 않습니다. 기존 개발 컨테이너에 초기 SQL을 재실행하거나 볼륨을 임의로 초기화하지 않습니다.
 
